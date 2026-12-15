@@ -422,6 +422,10 @@ func (kw *KubeUnit) kubeLoggingNoReconnect(streamWait *sync.WaitGroup, stdout *S
 	}
 
 	_, *stdoutErr = io.Copy(stdout, logStream)
+	if errors.Is(*stdoutErr, os.ErrClosed) {
+		// RunWorkUsingLogger closed stdout to stop this stream
+		*stdoutErr = nil
+	}
 	if *stdoutErr != nil {
 		kw.GetWorkceptor().nc.GetLogger().Error(
 			"Error streaming pod logs to stdout for pod %s/%s. Error: %s",
@@ -637,6 +641,10 @@ mainLoop:
 						msg, _, _ := kw.ProcessLogLine(line, sinceTime, successfulWrite)
 						if msg != "" {
 							_, err = stdout.Write([]byte(msg + "\n"))
+							if errors.Is(err, os.ErrClosed) {
+								// closed on purpose; keep the pod's own exit reason
+								return
+							}
 							if err != nil {
 								*stdoutErr = fmt.Errorf("error writing last line to stdout: %s", err)
 								kw.GetWorkceptor().nc.GetLogger().Error("Error writing last line to stdout: %s", err)
@@ -675,6 +683,10 @@ mainLoop:
 			}
 
 			_, err = stdout.Write([]byte(msg))
+			if errors.Is(err, os.ErrClosed) {
+				// RunWorkUsingLogger closed stdout to stop this stream
+				return
+			}
 			if err != nil {
 				*stdoutErr = fmt.Errorf("writing to stdout: %s", err)
 				kw.GetWorkceptor().nc.GetLogger().Error("Error writing to stdout: %s", err)
@@ -993,6 +1005,7 @@ func (kw *KubeUnit) RunWorkUsingLogger() {
 	}
 
 	var stdinErr error
+	var stdinShortErr error // stdin stream ended early; kept apart so that it does not stop stdout
 	var stdoutErr error
 
 	// finishedChan signal the stdin and stdout monitoring goroutine to stop
@@ -1183,13 +1196,14 @@ func (kw *KubeUnit) RunWorkUsingLogger() {
 				if stdin.Error() == io.EOF {
 					kw.UpdateBasicStatus(WorkStateRunning, "Pod Running", stdout.Size())
 				} else {
-					// this is probably not possible...
-					errMsg := fmt.Sprintf("Error reading stdin: %s", stdin.Error())
-					kw.GetWorkceptor().nc.GetLogger().Error("%s", errMsg)
-					kw.GetWorkceptor().nc.GetLogger().Error("Pod status at time of error %s", kw.Pod.Status.String())
-					kw.UpdateBasicStatus(WorkStateFailed, errMsg, stdout.Size())
-
-					close(stdinErrChan) // signal STDOUT goroutine to stop
+					// The attach stream can end cleanly before the pod has taken all of stdin, e.g.
+					// because the pod exited. Its log is still wanted, so fail the unit after reading
+					// it. The state stays Pending until then, so a restart does not resume the unit.
+					stdinShortErr = errors.New("stdin stream ended before all of stdin was sent")
+					if readErr := stdin.Error(); readErr != nil {
+						stdinShortErr = fmt.Errorf("error reading stdin: %w", readErr)
+					}
+					kw.GetWorkceptor().nc.GetLogger().Error("%s", stdinShortErr)
 				}
 			}
 		}()
@@ -1205,6 +1219,10 @@ func (kw *KubeUnit) RunWorkUsingLogger() {
 	}
 
 	streamWait.Wait()
+
+	if stdinShortErr != nil {
+		stdinErr = stdinShortErr
+	}
 
 	if stdinErr != nil || stdoutErr != nil {
 		var errDetail string

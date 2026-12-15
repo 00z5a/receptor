@@ -6349,3 +6349,159 @@ func TestGetSleepDuration(t *testing.T) {
 		})
 	}
 }
+
+// lateLogs serves two log lines and then EOF, calling beforeLine so that a test can order each
+// line against the stdin side.
+type lateLogs struct {
+	beforeLine func(int)
+	step       int
+	ended      bool
+}
+
+func (l *lateLogs) Read(p []byte) (int, error) {
+	l.step++
+	if l.step > 2 {
+		l.ended = true
+
+		return 0, io.EOF
+	}
+	l.beforeLine(l.step)
+
+	return copy(p, fmt.Sprintf("2026-01-01T00:00:0%d.000000000Z line %d\n", l.step, l.step)), nil
+}
+
+func (l *lateLogs) Close() error { return nil }
+
+func TestKubeUnit_RunWorkUsingLogger_StdinEndsBeforePodLog(t *testing.T) {
+	t.Setenv("RECEPTOR_KUBE_SUPPORT_RECONNECT", "enabled")
+
+	tests := []struct {
+		name       string
+		streamErr  error
+		wantStdout string
+		wantDetail []string
+	}{
+		{
+			name:       "pod stops taking stdin",
+			wantStdout: "line 1\nline 2\n",
+			wantDetail: []string{"stdin stream ended before all of stdin was sent", "OOMKilled"},
+		},
+		{
+			name:       "stdin stream fails",
+			streamErr:  errors.New("mock stdin failure"),
+			wantDetail: []string{"Error with pod's stdin: mock stdin failure"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RECEPTOR_KUBE_RETRY_COUNT", "1")
+			ctrl := gomock.NewController(t)
+			unitDir := t.TempDir()
+			assert.NoError(t, os.WriteFile(filepath.Join(unitDir, "stdin"), []byte("payload"), 0o600))
+
+			mockBaseWorkUnit := mock_workceptor.NewMockBaseWorkUnitForWorkUnit(ctrl)
+			mockNetceptor := mock_workceptor.NewMockNetceptorForWorkceptor(ctrl)
+			mockKubeAPI := mock_workceptor.NewMockKubeAPIer(ctrl)
+			mockNetceptor.EXPECT().NodeID().Return("test-node").AnyTimes()
+			mockNetceptor.EXPECT().GetLogger().Return(logger.NewReceptorLogger()).AnyTimes()
+			w, err := workceptor.New(context.Background(), mockNetceptor, t.TempDir())
+			assert.NoError(t, err)
+
+			status := &workceptor.StatusFileData{ExtraData: &workceptor.KubeExtraData{KubeNamespace: "default"}}
+			mockBaseWorkUnit.EXPECT().GetStatusLock().Return(&sync.RWMutex{}).AnyTimes()
+			mockBaseWorkUnit.EXPECT().GetStatusWithoutExtraData().Return(status).AnyTimes()
+			mockBaseWorkUnit.EXPECT().GetStatusCopy().Return(*status).AnyTimes()
+			mockBaseWorkUnit.EXPECT().GetContext().Return(context.Background()).AnyTimes()
+			mockBaseWorkUnit.EXPECT().GetWorkceptor().Return(w).AnyTimes()
+			mockBaseWorkUnit.EXPECT().ID().Return("test-unit-id").AnyTimes()
+			mockBaseWorkUnit.EXPECT().UnitDir().Return(unitDir).AnyTimes()
+			mockBaseWorkUnit.EXPECT().Init(w, "", "", workceptor.FileSystem{})
+			mockBaseWorkUnit.EXPECT().UpdateFullStatus(gomock.Any()).AnyTimes()
+
+			stdinDone := make(chan struct{})
+			var states []int
+			var failedDetail string
+			mockBaseWorkUnit.EXPECT().UpdateBasicStatus(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+				func(state int, detail string, _ int64) {
+					states = append(states, state)
+					failedDetail = detail
+				}).AnyTimes()
+
+			kubeConfig := workceptor.KubeWorkerCfg{AuthMethod: "incluster", StreamMethod: "logger"}
+			kubeUnit := kubeConfig.NewkubeWorker(mockBaseWorkUnit, w, "", "", mockKubeAPI).(*workceptor.KubeUnit)
+
+			podWith := func(state corev1.ContainerState) *corev1.Pod {
+				return &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+					Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+						{Name: workceptor.WorkerContainerName, State: state},
+					}},
+				}
+			}
+			running := podWith(corev1.ContainerState{Running: &corev1.ContainerStateRunning{}})
+			killed := podWith(corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}})
+
+			// A failed stream stops the log, so it fails after line 1; a short one ends before it.
+			firstLineWritten := make(chan struct{})
+			logs := &lateLogs{beforeLine: func(line int) {
+				if (tc.streamErr == nil) != (line == 1) {
+					return
+				}
+				if line == 2 {
+					close(firstLineWritten)
+				}
+				<-stdinDone
+				time.Sleep(200 * time.Millisecond) // time for stdout to be closed, if it is going to be
+			}}
+			logClient := fakerest.RESTClient{
+				Client: fakerest.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: logs}, nil
+				}),
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+			}
+
+			mockKubeAPI.EXPECT().Create(gomock.Any(), gomock.Any(), "default", gomock.Any(), gomock.Any()).Return(running, nil)
+			mockKubeAPI.EXPECT().OneTermEqualSelector("metadata.name", "test-pod").Return(&hasTerm{})
+			mockKubeAPI.EXPECT().UntilWithSync(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(&watch.Event{Object: running}, nil)
+			mockKubeAPI.EXPECT().SubResource(gomock.Any(), "test-pod", "default").Return(rest.NewRequest(&rest.RESTClient{}))
+			mockKubeAPI.EXPECT().NewSPDYExecutor(gomock.Any(), "POST", gomock.Any()).Return(&ex{}, nil)
+			// The pod takes one byte of stdin and the attach stream then ends.
+			mockKubeAPI.EXPECT().StreamWithContext(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _ remotecommand.Executor, options remotecommand.StreamOptions) error {
+					_, _ = options.Stdin.Read(make([]byte, 1))
+					if tc.streamErr != nil {
+						<-firstLineWritten
+					}
+					close(stdinDone)
+
+					return tc.streamErr
+				})
+			mockKubeAPI.EXPECT().GetLogs(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(logClient.Request()).AnyTimes()
+			mockKubeAPI.EXPECT().Get(gomock.Any(), gomock.Any(), "default", "test-pod", gomock.Any()).DoAndReturn(
+				func(context.Context, *kubernetes.Clientset, string, string, metav1.GetOptions) (*corev1.Pod, error) {
+					if logs.ended {
+						return killed, nil
+					}
+
+					return running, nil
+				}).AnyTimes()
+
+			kubeUnit.RunWorkUsingLogger()
+
+			stdout, err := os.ReadFile(filepath.Join(unitDir, "stdout"))
+			assert.NoError(t, err)
+			if tc.streamErr == nil {
+				// after a failed stream stdout is cut off on purpose, at whatever line it had reached
+				assert.Equal(t, tc.wantStdout, string(stdout))
+			}
+			for _, want := range tc.wantDetail {
+				assert.Contains(t, failedDetail, want)
+			}
+			assert.NotContains(t, failedDetail, "file already closed")
+			// never Running: a restart would resume the unit and lose the stdin failure
+			assert.NotContains(t, states, workceptor.WorkStateRunning)
+		})
+	}
+}
